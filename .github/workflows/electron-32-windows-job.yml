@@ -232,30 +232,6 @@ jobs:
           sccache --stop-server
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Check that the compiler cache has entries
-        if: steps.compile.outputs.checkpoint-key != ''
-        shell: pwsh
-        run: |
-          if (-not (Get-ChildItem -LiteralPath $env:SCCACHE_DIR -Recurse -File | Select-Object -First 1)) {
-            throw 'The compiler checkpoint is empty.'
-          }
-
-      - name: Save compiler checkpoint
-        if: steps.compile.outputs.checkpoint-key != ''
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: C:/electron-sccache
-          key: ${{ steps.compile.outputs.checkpoint-key }}
-
-      - name: Verify the saved checkpoint
-        if: steps.compile.outputs.checkpoint-key != ''
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: C:/electron-sccache
-          key: ${{ steps.compile.outputs.checkpoint-key }}
-          lookup-only: true
-          fail-on-cache-miss: true
-
       - name: Report remaining build disk
         if: always()
         shell: pwsh
@@ -263,16 +239,6 @@ jobs:
           $diskSummary = 'C: free disk at end of run: {0:N1} GiB.' -f ((Get-PSDrive C).Free / 1GB)
           Write-Host $diskSummary
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $diskSummary
-
-      - name: Report that another pass is needed
-        if: inputs.final-pass && steps.compile.outputs.checkpoint-key != ''
-        shell: pwsh
-        env:
-          RESUME_CHECKPOINT_KEY: ${{ steps.compile.outputs.checkpoint-key }}
-        run: |
-          $message = "The compiler checkpoint was saved. Resume with checkpoint-key=$env:RESUME_CHECKPOINT_KEY."
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $message
-          throw $message
 
       - name: Stage Electron ZIP
         id: package
@@ -342,3 +308,55 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+      - name: Prepare compiler cache save
+        id: cache-save
+        if: steps.compile.outputs.checkpoint-key != '' || steps.entry-smoke.outcome == 'success'
+        shell: pwsh
+        env:
+          CHECKPOINT_KEY: ${{ steps.compile.outputs.checkpoint-key }}
+        run: |
+          if (-not (Get-ChildItem -LiteralPath $env:SCCACHE_DIR -Recurse -File | Select-Object -First 1)) {
+            throw 'The compiler cache is empty.'
+          }
+
+          $key = $env:CHECKPOINT_KEY
+          if (-not $key) {
+            $key = "electron-32.3.3-win32-x64-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-complete"
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "key=$key"
+
+      - name: Save compiler cache
+        if: steps.cache-save.outputs.key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:/electron-sccache
+          key: ${{ steps.cache-save.outputs.key }}
+
+      - name: Verify the saved compiler cache
+        if: steps.cache-save.outputs.key != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:/electron-sccache
+          key: ${{ steps.cache-save.outputs.key }}
+          lookup-only: true
+          fail-on-cache-miss: true
+
+      - name: Report the completed build cache
+        if: steps.entry-smoke.outcome == 'success'
+        shell: pwsh
+        env:
+          COMPILER_CACHE_KEY: ${{ steps.cache-save.outputs.key }}
+        run: |
+          $message = 'Compiler cache saved. Reuse it on this branch with `checkpoint-key={0}`.' -f $env:COMPILER_CACHE_KEY
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $message
+
+      - name: Report that another pass is needed
+        if: inputs.final-pass && steps.compile.outputs.checkpoint-key != ''
+        shell: pwsh
+        env:
+          RESUME_CHECKPOINT_KEY: ${{ steps.compile.outputs.checkpoint-key }}
+        run: |
+          $message = "The compiler checkpoint was saved. Resume with checkpoint-key=$env:RESUME_CHECKPOINT_KEY."
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $message
+          throw $message
