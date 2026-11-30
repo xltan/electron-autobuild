@@ -1,313 +1,41 @@
-name: Electron 32.3.3 Windows build job
+name: Smoke test Windows compiler cache
 
 on:
   workflow_call:
     inputs:
+      smoke-case:
+        type: string
+        required: true
       final-pass:
-        description: Require a finished ZIP after saving any remaining checkpoint
         type: boolean
         default: false
-      checkpoint-key:
-        description: Cache key from the previous job
-        type: string
-        default: ''
-    outputs:
-      checkpoint-key:
-        description: Cache key to resume an interrupted compile
-        value: ${{ jobs.build.outputs.checkpoint-key }}
 
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 360
-    outputs:
-      checkpoint-key: ${{ steps.compile.outputs.checkpoint-key }}
+    timeout-minutes: 8
     env:
-      ELECTRON_BUILD_ROOT: C:\electron-build
-      DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
-      DEPOT_TOOLS_UPDATE: '0'
-      GIT_TERMINAL_PROMPT: '0'
       SCCACHE_DIR: C:\electron-sccache
-      SCCACHE_CACHE_SIZE: 8G
-      SCCACHE_IDLE_TIMEOUT: '0'
-
+      SMOKE_CASE: ${{ inputs.smoke-case }}
     steps:
-      - name: Free disk space
-        shell: pwsh
-        run: |
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
-            throw 'This cleanup is only for a disposable GitHub-hosted runner.'
-          }
-
-          $before = (Get-PSDrive C).Free
-          $paths = @(
-            'C:\Android',
-            'C:\Miniconda',
-            'C:\msys64',
-            'C:\vcpkg',
-            'C:\Program Files\Java',
-            'C:\Program Files\Microsoft SQL Server',
-            'C:\Program Files (x86)\Microsoft SQL Server'
-          )
-          foreach ($path in $paths) {
-            if (Test-Path -LiteralPath $path) {
-              Write-Host "Removing $path"
-              try {
-                Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop
-              } catch {
-                Write-Warning "Cleanup of $path was incomplete: $_"
-              }
-            }
-          }
-
-          $after = (Get-PSDrive C).Free
-          $diskSummary = 'C: free disk went from {0:N1} to {1:N1} GiB ({2:N1} GiB reclaimed).' -f ($before / 1GB), ($after / 1GB), (($after - $before) / 1GB)
-          Write-Host $diskSummary
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $diskSummary
-          if ($after -lt 100GB) {
-            Write-Warning 'Less than 100 GiB is free. The source build may run out of disk space.'
-          }
-
-      - name: Restore compiler checkpoint
-        if: inputs.checkpoint-key != ''
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: C:/electron-sccache
-          key: ${{ inputs.checkpoint-key }}
-          fail-on-cache-miss: true
-
-      - name: Install sccache
-        shell: pwsh
-        run: |
-          $archive = Join-Path $env:RUNNER_TEMP 'sccache.zip'
-          $release = 'sccache-v0.19.0-x86_64-pc-windows-msvc'
-          Invoke-WebRequest -Uri "https://github.com/mozilla/sccache/releases/download/v0.19.0/$release.zip" -OutFile $archive
-          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
-          if ($digest -ne '28be8c61f6b2c89b9eb2869f6af7f78e6f992e78a8abae0ce855fcc129cbeac1') {
-            throw "Unexpected sccache archive hash: $digest"
-          }
-          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
-          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:RUNNER_TEMP $release)
-
-      - name: Sync Electron and Chromium sources
-        shell: pwsh
-        run: |
-          # Keep Electron's patch files and Chromium's sources in LF form.
-          git config --global core.autocrlf false
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git config --global core.longpaths true
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git config --global user.name 'electron-autobuild'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git config --global user.email 'actions@users.noreply.github.com'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          New-Item -ItemType Directory -Path $env:ELECTRON_BUILD_ROOT | Out-Null
-          Set-Location $env:ELECTRON_BUILD_ROOT
-          git clone --branch v32.3.3 --depth 1 https://github.com/electron/electron.git src/electron
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $electronCommit = git -C src/electron rev-parse HEAD
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($electronCommit -ne 'b6bca84d71aaba3b50d7ed00b3e6565f3e31657f') {
-            throw "Unexpected Electron v32.3.3 commit: $electronCommit"
-          }
-
-          git init depot_tools
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -C depot_tools fetch --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git 31e21628c3a558d4f2189712e25849d608b3ff8c
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -C depot_tools checkout --detach FETCH_HEAD
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # The pinned depot_tools expects bundled Git on Windows. Use the runner's Git.
-          $gitCache = Get-Content -LiteralPath depot_tools/git_cache.py -Raw
-          $gitCache.Replace("'git.bat' if", "'git.exe' if") |
-            Set-Content -LiteralPath depot_tools/git_cache.py -Encoding utf8NoBOM -NoNewline
-          $env:PATH = "$env:ELECTRON_BUILD_ROOT\depot_tools;$env:PATH"
-
-          gclient.bat config --name src/electron --unmanaged --custom-var=checkout_pgo_profiles=False https://github.com/electron/electron
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gclient.bat sync --no-history --jobs=4 --nohooks
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host ('Free after source sync: {0:N1} GiB.' -f ((Get-PSDrive C).Free / 1GB))
-
-      - name: Apply Electron patches and run dependency hooks
-        shell: pwsh
-        env:
-          ELECTRON_USE_THREE_WAY_MERGE_FOR_PATCHES: '1'
-        run: |
-          Set-Location $env:ELECTRON_BUILD_ROOT
-          $env:PATH = "$env:ELECTRON_BUILD_ROOT\depot_tools;$env:PATH"
-
-          # Electron v32.3.3's OSR backport uses a blob outside the shallow Chromium checkout.
-          $blob = 'dad9598799a670b3cfb14965bc8a7b4ea3b4f95f'
-          $response = Invoke-RestMethod -Uri "https://api.github.com/repos/chromium/chromium/git/blobs/$blob"
-          $preimage = Join-Path $env:ELECTRON_BUILD_ROOT 'video-capture-oracle.preimage'
-          [IO.File]::WriteAllBytes($preimage, [Convert]::FromBase64String($response.content))
-          $storedBlob = git -C src hash-object -w --no-filters $preimage
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($storedBlob -ne $blob) {
-            throw "Unexpected Chromium patch base hash: $storedBlob"
-          }
-
-          gclient.bat runhooks
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host ('Free after dependency hooks: {0:N1} GiB.' -f ((Get-PSDrive C).Free / 1GB))
-
-      - name: Check out the experiment patch and smoke app
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-
-      - name: Apply the bytecode entry patch
-        shell: pwsh
-        run: |
-          $electronSource = Join-Path $env:ELECTRON_BUILD_ROOT 'src/electron'
-          $patch = Join-Path $env:GITHUB_WORKSPACE 'electron_patches/0001-require-jsc-app-entry.patch'
-          git -C $electronSource apply --check $patch
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -C $electronSource apply $patch
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Apply the V8 Ignition opcode patch
-        shell: pwsh
-        run: |
-          $v8Source = Join-Path $env:ELECTRON_BUILD_ROOT 'src/v8'
-          $patch = Join-Path $env:GITHUB_WORKSPACE 'electron_patches/0002-change-v8-ignition-opcodes.patch'
-          git -C $v8Source apply --check $patch
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -C $v8Source apply $patch
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Build the Windows x64 distribution
+      - name: Create a fixture compiler cache
         id: compile
         shell: pwsh
-        env:
-          CHECKPOINT_SUFFIX: ${{ inputs.final-pass && 'second' || 'first' }}
         run: |
-          $ninja = (Get-Command ninja.exe -CommandType Application).Source
-          $env:PATH = "$env:ELECTRON_BUILD_ROOT\depot_tools;$env:PATH"
-          Set-Location "$env:ELECTRON_BUILD_ROOT\src"
-          $env:CHROMIUM_BUILDTOOLS_PATH = "$env:ELECTRON_BUILD_ROOT\src\buildtools"
-          New-Item -ItemType Directory -Path out/Release -Force | Out-Null
-          @'
-          import("//electron/build/args/release.gn")
-          target_cpu = "x64"
-          cc_wrapper = "sccache.exe"
-          chrome_pgo_phase = 0
-          symbol_level = 0
-          blink_symbol_level = 0
-          v8_symbol_level = 0
-          '@ | Set-Content -Path out/Release/args.gn -Encoding ascii
-          & .\buildtools\win\gn.exe gen out/Release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # Start separately so stopping Ninja and its children leaves the cache server running.
-          sccache --start-server
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Add-Content -Path $env:GITHUB_OUTPUT -Value 'cache-started=true'
-          $compile = Start-Process -FilePath $ninja -ArgumentList '-C', 'out/Release', 'electron:electron_dist_zip' -NoNewWindow -PassThru
-          # Leave about 45 minutes for the checkpoint upload after the usual source setup.
-          $budget = 285
-
-          if (-not $compile.WaitForExit($budget * 60000)) {
-            Write-Host "Stopping Ninja after $budget minutes to save compiler output."
-            taskkill.exe /PID $compile.Id /T /F
-            $shutdownExitCode = $LASTEXITCODE
-            # taskkill can report a child-process error even after stopping Ninja.
-            if (-not $compile.WaitForExit(30000)) {
-              throw "Ninja did not exit after the checkpoint stop (taskkill exit code $shutdownExitCode)."
-            }
-            $checkpoint = "electron-32.3.3-win32-x64-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:CHECKPOINT_SUFFIX"
-            Add-Content -Path $env:GITHUB_OUTPUT -Value "checkpoint-key=$checkpoint"
-            exit 0
+          New-Item -ItemType Directory -Path $env:SCCACHE_DIR | Out-Null
+          Set-Content -LiteralPath (Join-Path $env:SCCACHE_DIR 'fixture.txt') -Value $env:SMOKE_CASE
+          if ($env:SMOKE_CASE -eq 'checkpoint') {
+            $key = "electron-32.3.3-win32-x64-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-first"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "checkpoint-key=$key"
           }
 
-          $compile.WaitForExit()
-          if ($compile.ExitCode -ne 0) { exit $compile.ExitCode }
-
-      - name: Report compiler cache and stop the server
-        if: always() && steps.compile.outputs.cache-started == 'true'
-        shell: pwsh
-        run: |
-          sccache --show-stats
-          sccache --stop-server
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Report remaining build disk
-        if: always()
-        shell: pwsh
-        run: |
-          $diskSummary = 'C: free disk at end of run: {0:N1} GiB.' -f ((Get-PSDrive C).Free / 1GB)
-          Write-Host $diskSummary
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $diskSummary
-
-      - name: Stage Electron ZIP
-        id: package
-        if: steps.compile.outputs.checkpoint-key == ''
-        shell: pwsh
-        run: |
-          $archive = Join-Path $env:ELECTRON_BUILD_ROOT 'electron-v32.3.3-win32-x64.zip'
-          Move-Item -LiteralPath "$env:ELECTRON_BUILD_ROOT\src\out\Release\dist.zip" -Destination $archive
-          Get-FileHash -LiteralPath $archive -Algorithm SHA256
-
-      - name: Verify packaged Electron version and architecture
-        id: verify
-        if: steps.package.outcome == 'success'
-        timeout-minutes: 3
-        shell: pwsh
-        env:
-          ELECTRON_RUN_AS_NODE: '1'
-        run: |
-          $archive = Join-Path $env:ELECTRON_BUILD_ROOT 'electron-v32.3.3-win32-x64.zip'
-          $smokeDir = Join-Path $env:RUNNER_TEMP 'electron-version-check'
-          Expand-Archive -LiteralPath $archive -DestinationPath $smokeDir
-          $probe = Join-Path $smokeDir 'check-version.cjs'
-          $env:ELECTRON_VERSION_PROBE_RESULT = Join-Path $smokeDir 'electron-version.txt'
-          # A Windows GUI executable can finish without returning stdout to PowerShell.
-          @'
-          const { writeFileSync } = require('node:fs');
-          writeFileSync(process.env.ELECTRON_VERSION_PROBE_RESULT, `${process.versions.electron} ${process.arch}`);
-          '@ | Set-Content -LiteralPath $probe -Encoding ascii
-          $electron = Start-Process -FilePath (Join-Path $smokeDir 'electron.exe') `
-            -ArgumentList ('"{0}"' -f $probe) -WorkingDirectory $smokeDir -NoNewWindow -Wait -PassThru
-          if ($electron.ExitCode -ne 0) {
-            throw "Electron version probe exited with code $($electron.ExitCode)."
-          }
-          if (-not (Test-Path -LiteralPath $env:ELECTRON_VERSION_PROBE_RESULT -PathType Leaf)) {
-            throw 'Electron exited without writing its version and architecture.'
-          }
-          $version = Get-Content -LiteralPath $env:ELECTRON_VERSION_PROBE_RESULT -Raw
-          if ($version -ne '32.3.3 x64') {
-            throw "Unexpected Electron version or architecture: $version"
-          }
-          Write-Host "Verified Electron $version."
-
-      - name: Smoke test modified and stock Electron bytecode
+      - name: Simulate the entry-point smoke test
         id: entry-smoke
-        if: steps.verify.outcome == 'success'
-        timeout-minutes: 5
+        if: steps.compile.outputs.checkpoint-key == ''
+        continue-on-error: ${{ inputs.smoke-case == 'failed-test' }}
         shell: pwsh
         run: |
-          $electron = Join-Path $env:RUNNER_TEMP 'electron-version-check/electron.exe'
-          $stockZip = Join-Path $env:RUNNER_TEMP 'stock-electron.zip'
-          $stockDir = Join-Path $env:RUNNER_TEMP 'stock-electron'
-          Invoke-WebRequest -Uri 'https://github.com/electron/electron/releases/download/v32.3.3/electron-v32.3.3-win32-x64.zip' -OutFile $stockZip
-          $stockHash = (Get-FileHash -LiteralPath $stockZip -Algorithm SHA256).Hash
-          if ($stockHash -ne '8fb1d3647eb17f7eecaa8e1711ff1f2febdf7dd3eb89af76a32a258618727e13') {
-            throw "Unexpected stock Electron SHA-256: $stockHash"
-          }
-          Expand-Archive -LiteralPath $stockZip -DestinationPath $stockDir
-          $stockElectron = Join-Path $stockDir 'electron.exe'
-          & "$env:GITHUB_WORKSPACE/smoke-app/verify-entrypoints.ps1" -Electron $electron -StockElectron $stockElectron
-
-      - name: Upload Electron ZIP
-        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ steps.entry-smoke.outcome == 'success' && 'electron-v32.3.3-win32-x64' || 'electron-v32.3.3-win32-x64-unverified' }}
-          path: C:/electron-build/electron-v32.3.3-win32-x64.zip
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+          if ($env:SMOKE_CASE -eq 'failed-test') { throw 'Fixture: smoke test failed.' }
 
       - name: Prepare compiler cache save
         id: cache-save
@@ -360,3 +88,23 @@ jobs:
           $message = "The compiler checkpoint was saved. Resume with checkpoint-key=$env:RESUME_CHECKPOINT_KEY."
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $message
           throw $message
+
+      - name: Verify the cache key for this case
+        shell: pwsh
+        env:
+          ACTUAL_KEY: ${{ steps.cache-save.outputs.key }}
+          SMOKE_OUTCOME: ${{ steps.entry-smoke.outcome }}
+        run: |
+          $prefix = "electron-32.3.3-win32-x64-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $expected = switch ($env:SMOKE_CASE) {
+            'complete' { "$prefix-complete" }
+            'checkpoint' { "$prefix-first" }
+            'failed-test' { '' }
+          }
+          if ([string]$env:ACTUAL_KEY -ne $expected) {
+            throw "Expected cache key '$expected', got '$env:ACTUAL_KEY'."
+          }
+          if ($env:SMOKE_CASE -eq 'failed-test' -and $env:SMOKE_OUTCOME -ne 'failure') {
+            throw 'The fixture did not generate the expected smoke-test failure.'
+          }
+          Write-Host "Verified compiler cache behavior for $env:SMOKE_CASE."
